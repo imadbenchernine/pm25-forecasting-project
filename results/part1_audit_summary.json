@@ -1,0 +1,39 @@
+{
+  "integrity": {
+    "n_rows_raw": 41718,
+    "n_cols_raw": 15,
+    "date_min": "2016-11-25",
+    "date_max": "2026-04-06",
+    "invalid_dates": 0,
+    "n_unique_ids": 98,
+    "n_unique_sensor_names": 94,
+    "exact_row_duplicates": 0,
+    "dup_date_id": 0,
+    "dup_date_sensor_name": 2,
+    "dup_date_coords": 0,
+    "dual_id_sensors": {
+      "LA ALJORRA": 2,
+      "MOLINA DE SEGURA": 2,
+      "MOMPEAN": 2,
+      "SAN BASILIO": 2
+    },
+    "dual_sensor_ids": {},
+    "inconsistent_id_coords": 0,
+    "lat_range": [
+      36.13331699932336,
+      43.5302972250095
+    ],
+    "lon_range": [
+      -5.663499999930786,
+      9.136389000276088
+    ],
+    "in_mediterranean_bounds": true
+  },
+  "high_aod_threshold_q75_dev": 0.197,
+  "sentinel_corr_max_diff_across_temporal_folds": 0.14232233034128777,
+  "n_dev_rows": 31172,
+  "n_test_2025_rows": 8036,
+  "n_post_2026_rows": 1185,
+  "n_test_all_rows": 9221,
+  "n_model_features": 49
+}

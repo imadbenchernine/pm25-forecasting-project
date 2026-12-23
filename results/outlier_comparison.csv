@@ -1,0 +1,5 @@
+method,scope,threshold,n_flagged,pct_flagged
+Tukey IQR (1.5x),Univariate PM2.5,"[-6.38, 23.13]",1551,3.8397742183051515
+Z-score (|z| > 3),Univariate PM2.5,> 38.47,228,0.5644542371202931
+Isolation Forest (5%),Multivariate (6 vars),contamination=0.05,2020,5.000866486767509
+Local Outlier Factor (5%),Multivariate (6 vars),"k=20, contam=0.05",2020,5.000866486767509

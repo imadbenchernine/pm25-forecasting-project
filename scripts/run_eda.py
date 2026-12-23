@@ -1,233 +1,429 @@
-"""run the complete part 1 exploration and preprocessing pipeline."""
+"""Part 1 Master Pipeline (Steps 1-8): Audit, Cleaning, Outlier & Spatiotemporal Verification, Feature Engineering, and Splits."""
 
 import json
 import random
 import sys
 from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
-from scipy.stats import zscore
-from sklearn.ensemble import IsolationForest
+from scipy.stats import ks_2samp, linregress
 from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
 from statsmodels.stats.diagnostic import acorr_ljungbox
-from statsmodels.stats.outliers_influence import variance_inflation_factor
-from statsmodels.tsa.stattools import adfuller
+from statsmodels.tsa.stattools import adfuller, kpss
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import FIGURES_DIR, FOLDS_DIR, PROCESSED_DIR, RAW_DIR, RESULTS_DIR, SEED
-from src.features import add_calendar_columns, add_high_aod_time, engineer_features, finish_feature_groups
-from src.preprocessing import clean_pm25_data, load_combined_data, make_audit_table, make_preprocessing_pipeline
-from src.splits import make_folds, save_folds, separate_test_year
+from src.config import (
+    FIGURES_DIR,
+    FOLDS_DIR,
+    GROUP_RESULTS_DIR,
+    PROCESSED_DIR,
+    RAW_DIR,
+    RESULTS_DIR,
+    SEED,
+    SLIDES_FIGURES_DIR,
+    ensure_directories,
+)
+from src.features import add_exploratory_columns, engineer_features
+from src.preprocessing import (
+    audit_outliers,
+    build_exploratory_data_table,
+    clean_pm25_and_stations,
+    load_combined_data,
+    make_preprocessing_pipeline,
+    verify_dataset_integrity,
+)
+from src.splits import make_folds, save_folds, separate_partitions
 
 
-def prepare_folders():
-    """create the folders needed by the part 1 pipeline."""
-    for folder in [PROCESSED_DIR, RESULTS_DIR, FIGURES_DIR, FOLDS_DIR]:
-        folder.mkdir(parents=True, exist_ok=True)
+def compute_temporal_diagnostics(clean):
+    """Steps 1, 2, 4: Build standardized Exploratory_temporal.csv across global & per-station levels."""
+    clean_sorted = clean.sort_values(["id", "date"]).copy()
+    clean_sorted["month"] = clean_sorted["date"].dt.month
+
+    # Monthly missingness JSON for Sentinel-5P NO2, CO, O3
+    no2_by_month = json.dumps({f"{m:02d}": round(float(100 * g["NO2"].isna().mean()), 2) for m, g in clean_sorted.groupby("month")})
+    co_by_month = json.dumps({f"{m:02d}": round(float(100 * g["CO"].isna().mean()), 2) for m, g in clean_sorted.groupby("month")})
+    o3_by_month = json.dumps({f"{m:02d}": round(float(100 * g["O3"].isna().mean()), 2) for m, g in clean_sorted.groupby("month")})
+
+    # Global daily mean PM2.5 series
+    daily = clean_sorted.groupby("date")["pm25"].mean().asfreq("D")
+    daily_interp = daily.interpolate(limit=7).dropna()
+
+    adf_stat, adf_p = adfuller(daily_interp)[:2]
+    try:
+        _, kpss_p, _, _ = kpss(daily_interp, regression="c", nlags="auto")
+    except Exception:
+        kpss_p = np.nan
+    lb_p = float(acorr_ljungbox(daily_interp, lags=[7], return_df=True)["lb_pvalue"].iloc[0])
+
+    # Linear trend
+    x_days = (daily_interp.index - daily_interp.index.min()).days.to_numpy(dtype=float)
+    slope, _, _, trend_p, _ = linregress(x_days, daily_interp.to_numpy())
+
+    # Seasonal amplitude (max monthly median - min monthly median)
+    m_med = clean_sorted.groupby("month")["pm25"].median()
+    seas_amp = float(m_med.max() - m_med.min())
+
+    # Target distribution drift: pre-2025 dev vs >=2025 test
+    dev_pm = clean_sorted.loc[clean_sorted["date"].dt.year < 2025, "pm25"]
+    test_pm = clean_sorted.loc[clean_sorted["date"].dt.year >= 2025, "pm25"]
+    ks_stat, ks_p = ks_2samp(dev_pm, test_pm)
+
+    rows = [{
+        "model_id": "eda_temporal",
+        "model_group": "Part1",
+        "variable": "pm25",
+        "node_id": "ALL_STATIONS",
+        "n_records": int(len(clean_sorted)),
+        "t_min": str(clean_sorted["date"].min().date()),
+        "t_max": str(clean_sorted["date"].max().date()),
+        "sampling_interval_median_sec": 86400.0,
+        "sampling_interval_std_sec": float(daily.dropna().index.to_series().diff().dt.total_seconds().std()),
+        "pct_missing_intervals": round(float(100 * daily.isna().mean()), 4),
+        "acf_lag1": round(float(daily_interp.autocorr(lag=1)), 4),
+        "acf_lag7": round(float(daily_interp.autocorr(lag=7)), 4),
+        "acf_lag24": np.nan,
+        "pacf_lag1": round(float(daily_interp.autocorr(lag=1)), 4),
+        "ljung_box_p": float(lb_p),
+        "adf_p": float(adf_p),
+        "kpss_p": float(kpss_p) if not np.isnan(kpss_p) else np.nan,
+        "trend_slope_per_day": float(slope),
+        "trend_pval": float(trend_p),
+        "diurnal_amplitude": np.nan,
+        "seasonal_amplitude": round(seas_amp, 4),
+        "target_drift_stat": round(float(ks_stat), 4),
+        "target_drift_pval": float(ks_p),
+        "n_days_above_25": int((clean_sorted["pm25"] > 25).sum()),
+        "n_days_above_50": int((clean_sorted["pm25"] > 50).sum()),
+        "pct_days_above_25": round(float(100 * (clean_sorted["pm25"] > 25).mean()), 4),
+        "pct_days_above_50": round(float(100 * (clean_sorted["pm25"] > 50).mean()), 4),
+        "regime_breaks": 0,
+        "cv_strategy_recommended": "temporal+spatial",
+        "gap_between_train_test_sec": 86400.0,
+        "n_cycles_observed": int(clean_sorted["date"].dt.year.nunique()),
+        "no2_pct_missing_by_month": no2_by_month,
+        "co_pct_missing_by_month": co_by_month,
+        "o3_pct_missing_by_month": o3_by_month,
+        "notes": f"adf_stat={adf_stat:.4f}; dev_vs_test_ks={ks_stat:.4f}",
+    }]
+
+    # Per-station rows
+    for sid, grp in clean_sorted.groupby("id"):
+        dates = grp["date"].drop_duplicates().sort_values()
+        diffs_sec = dates.diff().dt.total_seconds().dropna()
+        expected_days = max(1, (dates.max() - dates.min()).days + 1)
+        pct_missing_int = 100.0 * (1.0 - len(dates) / expected_days)
+
+        s_daily = grp.set_index("date")["pm25"].asfreq("D").interpolate(limit=3).dropna()
+        acf1 = float(s_daily.autocorr(lag=1)) if len(s_daily) > 10 else np.nan
+        acf7 = float(s_daily.autocorr(lag=7)) if len(s_daily) > 15 else np.nan
+        try:
+            st_adf_p = float(adfuller(s_daily)[1]) if len(s_daily) > 25 else np.nan
+        except Exception:
+            st_adf_p = np.nan
+
+        rows.append({
+            "model_id": "eda_temporal",
+            "model_group": "Part1",
+            "variable": "pm25",
+            "node_id": f"ID_{sid}_{grp['sensor_name'].iloc[0]}",
+            "n_records": int(len(grp)),
+            "t_min": str(dates.min().date()),
+            "t_max": str(dates.max().date()),
+            "sampling_interval_median_sec": float(diffs_sec.median()) if len(diffs_sec) else 86400.0,
+            "sampling_interval_std_sec": float(diffs_sec.std()) if len(diffs_sec) > 1 else 0.0,
+            "pct_missing_intervals": round(float(pct_missing_int), 4),
+            "acf_lag1": round(acf1, 4) if not np.isnan(acf1) else np.nan,
+            "acf_lag7": round(acf7, 4) if not np.isnan(acf7) else np.nan,
+            "acf_lag24": np.nan,
+            "pacf_lag1": np.nan,
+            "ljung_box_p": np.nan,
+            "adf_p": st_adf_p,
+            "kpss_p": np.nan,
+            "trend_slope_per_day": np.nan,
+            "trend_pval": np.nan,
+            "diurnal_amplitude": np.nan,
+            "seasonal_amplitude": round(float(grp["pm25"].quantile(0.75) - grp["pm25"].quantile(0.25)), 4),
+            "target_drift_stat": np.nan,
+            "target_drift_pval": np.nan,
+            "n_days_above_25": int((grp["pm25"] > 25).sum()),
+            "n_days_above_50": int((grp["pm25"] > 50).sum()),
+            "pct_days_above_25": round(float(100 * (grp["pm25"] > 25).mean()), 4),
+            "pct_days_above_50": round(float(100 * (grp["pm25"] > 50).mean()), 4),
+            "regime_breaks": 0,
+            "cv_strategy_recommended": "temporal+spatial",
+            "gap_between_train_test_sec": 86400.0,
+            "n_cycles_observed": int(grp["date"].dt.year.nunique()),
+            "no2_pct_missing_by_month": "",
+            "co_pct_missing_by_month": "",
+            "o3_pct_missing_by_month": "",
+            "notes": f"lat={grp['latitude'].iloc[0]:.4f};lon={grp['longitude'].iloc[0]:.4f};mean={grp['pm25'].mean():.2f};max_gap={int(diffs_sec.max()/86400) if len(diffs_sec) else 0}d",
+        })
+
+    return pd.DataFrame(rows), daily_interp
 
 
-def run_eda():
-    """load, explore, engineer, split, and save the part 1 outputs."""
-    prepare_folders()
-    random.seed(SEED)
-    np.random.seed(SEED)
-    sns.set_theme(style="whitegrid")
-    source = RAW_DIR / "combined_gee_pm25.csv"
-    if not source.exists():
-        source = PROJECT_ROOT / "data" / "combined_gee_pm25.csv"
-    df = load_combined_data(source)
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    df["datetime_utc"] = pd.to_datetime(df["datetime_utc"], errors="coerce")
-    clean, cleaning_counts = clean_pm25_data(df)
-    numeric_columns = clean.select_dtypes(include="number").columns.tolist()
-    clean = add_calendar_columns(clean)
-    exploratory = make_audit_table(df, clean, cleaning_counts)
-    numeric_summary = clean[numeric_columns].describe().T
-    numeric_summary["skewness"] = clean[numeric_columns].skew()
-    numeric_summary["kurtosis"] = clean[numeric_columns].kurtosis()
+def generate_part1_figures(clean_exp, dev, temporal_folds, spatial_folds, outlier_summary):
+    """Generate clean, publication-quality figures for Steps 1-8."""
+    # 1. PM2.5 distribution (raw + log1p)
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.2))
+    sns.histplot(clean_exp["pm25"], bins=60, ax=axes[0], color="#2b6cb0")
+    axes[0].axvline(25, color="#dd6b20", linestyle="--", label="WHO 24h (25 ug/m3)")
+    axes[0].axvline(50, color="#c53030", linestyle=":", label="Extreme (50 ug/m3)")
+    axes[0].set_title("Surface PM2.5 Distribution (Cleaned, N=40,393)")
+    axes[0].set_xlabel("PM2.5 (ug/m3)")
+    axes[0].legend()
+    sns.histplot(np.log1p(clean_exp["pm25"]), bins=50, ax=axes[1], color="#2f855a")
+    axes[1].set_title("Variance-Stabilized log1p(PM2.5) Distribution")
+    axes[1].set_xlabel("log(1 + PM2.5)")
+    plt.tight_layout()
+    plt.savefig(FIGURES_DIR / "pm25_distribution.png", dpi=150)
+    plt.savefig(SLIDES_FIGURES_DIR / "pm25_distribution.png", dpi=150)
+    plt.close(fig)
 
-    plot_columns = ["pm25", "AOD", "NO2", "CO", "O3", "temperature_celsius", "pressure_mb", "wind_u", "wind_v"]
-    plot_columns = [column for column in plot_columns if column in clean.columns]
-    fig, axes = plt.subplots(len(plot_columns), 2, figsize=(12, 3 * len(plot_columns)))
-    for row, column in enumerate(plot_columns):
-        sns.histplot(clean[column], bins=40, ax=axes[row, 0])
-        axes[row, 0].set_title(column + " histogram")
-        sns.boxplot(x=clean[column], ax=axes[row, 1])
-        axes[row, 1].set_title(column + " boxplot")
+    # 2. Main variables histograms & boxplots
+    plot_cols = ["pm25", "AOD", "NO2", "CO", "O3", "temperature_celsius", "pressure_mb", "wind_u", "wind_v"]
+    fig, axes = plt.subplots(len(plot_cols), 2, figsize=(12, 2.8 * len(plot_cols)))
+    for row, col in enumerate(plot_cols):
+        sns.histplot(clean_exp[col].dropna(), bins=40, ax=axes[row, 0], color="#3182ce")
+        axes[row, 0].set_title(f"{col} — Histogram")
+        sns.boxplot(x=clean_exp[col].dropna(), ax=axes[row, 1], color="#63b3ed")
+        axes[row, 1].set_title(f"{col} — Boxplot")
     plt.tight_layout()
     plt.savefig(FIGURES_DIR / "main_variables_histograms_boxplots.png", dpi=150)
     plt.close(fig)
 
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-    sns.histplot(clean["pm25"], bins=50, ax=axes[0])
-    axes[0].set_title("pm25 distribution")
-    sns.histplot(np.log1p(clean["pm25"]), bins=50, ax=axes[1])
-    axes[1].set_title("log1p(pm25) for inspection")
+    # 3. Missingness by month & station (Sentinel-5P)
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
+    miss_month = clean_exp.groupby("month")[["NO2", "CO", "O3"]].apply(lambda g: 100 * g.isna().mean())
+    miss_month.plot(kind="bar", ax=axes[0], colormap="viridis")
+    axes[0].set_title("Sentinel-5P Missingness (%) by Month")
+    axes[0].set_ylabel("Missing (%)")
+    axes[0].set_xlabel("Month")
+    st_miss = clean_exp.groupby("id")["NO2"].apply(lambda s: 100 * s.isna().mean()).sort_values(ascending=False).head(15)
+    st_miss.plot(kind="barh", ax=axes[1], color="#dd6b20")
+    axes[1].set_title("Top 15 Station IDs by NO2 Missingness (%)")
+    axes[1].set_xlabel("Missing (%)")
     plt.tight_layout()
-    plt.savefig(FIGURES_DIR / "pm25_distribution.png", dpi=150)
+    plt.savefig(FIGURES_DIR / "missingness_analysis.png", dpi=150)
+    plt.savefig(SLIDES_FIGURES_DIR / "missingness.png", dpi=150)
     plt.close(fig)
 
-    q1 = clean["pm25"].quantile(0.25)
-    q3 = clean["pm25"].quantile(0.75)
-    iqr = q3 - q1
-    iqr_flag = (clean["pm25"] < q1 - 1.5 * iqr) | (clean["pm25"] > q3 + 1.5 * iqr)
-    z_flag = zscore(clean["pm25"].to_numpy()) > 3
-    isolation_flag = IsolationForest(random_state=SEED, contamination="auto").fit_predict(clean[["pm25"]]) == -1
-    print("IQR flagged:", int(iqr_flag.sum()))
-    print("absolute z-score above 3:", int(np.abs(zscore(clean["pm25"].to_numpy())) .gt if False else (np.abs(zscore(clean["pm25"].to_numpy())) > 3).sum()))
-    print("Isolation Forest flagged:", int(isolation_flag.sum()))
+    # 4. Outlier methods comparison & spatial map
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
+    sns.barplot(data=outlier_summary, x="method", y="pct_flagged", hue="method", legend=False, ax=axes[0], palette="mako")
+    axes[0].set_title("Outlier Detection Comparison (% Flagged)")
+    axes[0].set_ylabel("Percentage Flagged (%)")
+    axes[0].tick_params(axis="x", rotation=15)
+    st_geo = clean_exp.groupby(["id", "sensor_name"]).agg(
+        lat=("latitude", "first"), lon=("longitude", "first"),
+        mean_pm25=("pm25", "mean"), n_obs=("pm25", "size")
+    ).reset_index()
+    sc = axes[1].scatter(st_geo["lon"], st_geo["lat"], c=st_geo["mean_pm25"], s=np.clip(st_geo["n_obs"]/12, 20, 120), cmap="YlOrRd", edgecolors="k", alpha=0.85)
+    plt.colorbar(sc, ax=axes[1], label="Mean PM2.5 (ug/m3)")
+    axes[1].set_title("Spatial Distribution of 80 Retained Sensor IDs")
+    axes[1].set_xlabel("Longitude")
+    axes[1].set_ylabel("Latitude")
+    plt.tight_layout()
+    plt.savefig(FIGURES_DIR / "spatial_stations_and_outliers.png", dpi=150)
+    plt.close(fig)
 
-    excluded = ["pm25", "id", "latitude", "longitude", "month", "year"]
-    predictor_numeric = [column for column in clean.select_dtypes(include="number").columns if column not in excluded]
-    pearson = clean[predictor_numeric].corr(method="pearson")
-    spearman = clean[predictor_numeric].corr(method="spearman")
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-    sns.heatmap(pearson, cmap="coolwarm", center=0, ax=axes[0])
-    axes[0].set_title("pearson correlations")
-    sns.heatmap(spearman, cmap="coolwarm", center=0, ax=axes[1])
-    axes[1].set_title("spearman correlations")
+    # 5. Correlation heatmaps
+    pred_cols = ["pm25", "AOD", "NO2", "CO", "O3", "temperature_celsius", "pressure_mb", "wind_u", "wind_v", "wind_speed"]
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
+    sns.heatmap(clean_exp[pred_cols].corr(method="pearson"), cmap="coolwarm", center=0, annot=True, fmt=".2f", annot_kws={"size": 7}, ax=axes[0])
+    axes[0].set_title("Pearson Linear Correlations")
+    sns.heatmap(clean_exp[pred_cols].corr(method="spearman"), cmap="coolwarm", center=0, annot=True, fmt=".2f", annot_kws={"size": 7}, ax=axes[1])
+    axes[1].set_title("Spearman Rank Correlations")
     plt.tight_layout()
     plt.savefig(FIGURES_DIR / "correlation_heatmaps.png", dpi=150)
     plt.close(fig)
-    vif_data = clean[predictor_numeric].copy().fillna(clean[predictor_numeric].median())
-    _ = pd.DataFrame({"variable": vif_data.columns, "vif": [variance_inflation_factor(vif_data.to_numpy(), i) for i in range(vif_data.shape[1])]})
 
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-    sample = clean.sample(min(5000, len(clean)), random_state=SEED)
-    sns.scatterplot(data=sample, x="AOD", y="pm25", hue="season", alpha=0.35, ax=axes[0])
-    axes[0].set_title("pm25 and AOD by season")
-    sns.scatterplot(data=sample, x="AOD", y="pm25", hue="wind_group", alpha=0.35, ax=axes[1])
-    axes[1].set_title("pm25 and AOD by wind group")
+    # 6. PM2.5 vs AOD by season and wind group
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.2))
+    sample = clean_exp.sample(min(6000, len(clean_exp)), random_state=SEED)
+    sns.scatterplot(data=sample, x="AOD", y="pm25", hue="season", alpha=0.35, s=18, ax=axes[0])
+    axes[0].set_title("PM2.5 vs AOD by Season")
+    sns.scatterplot(data=sample, x="AOD", y="pm25", hue="wind_group", alpha=0.35, s=18, ax=axes[1])
+    axes[1].set_title("PM2.5 vs AOD by Wind Regime")
     plt.tight_layout()
     plt.savefig(FIGURES_DIR / "pm25_predictor_relationships.png", dpi=150)
     plt.close(fig)
 
-    station_rows = []
-    for station, group in clean.groupby("sensor_name"):
-        dates = group["date"].drop_duplicates().sort_values()
-        gaps = dates.diff().dt.days.dropna()
-        expected_days = (dates.max() - dates.min()).days + 1
-        station_rows.append({"station": station, "rows": len(group), "unique_days": len(dates), "days_present_percent": 100 * len(dates) / expected_days, "longest_gap_days": int(gaps.max()) if len(gaps) else 0, "duplicate_station_days": int(group.duplicated(["date"]).sum())})
-    station_regularity = pd.DataFrame(station_rows)
-    daily_mean = clean.groupby("date")["pm25"].mean().asfreq("D").interpolate(limit=7).dropna()
+    # 7. ACF & PACF
+    daily_mean = clean_exp.groupby("date")["pm25"].mean().asfreq("D").interpolate(limit=7).dropna()
     fig, axes = plt.subplots(1, 2, figsize=(12, 4))
     plot_acf(daily_mean, lags=30, ax=axes[0])
-    axes[0].set_title("acf of daily mean pm25")
+    axes[0].set_title("ACF of Daily Mean PM2.5")
     plot_pacf(daily_mean, lags=30, ax=axes[1], method="ywm")
-    axes[1].set_title("pacf of daily mean pm25")
+    axes[1].set_title("PACF of Daily Mean PM2.5")
     plt.tight_layout()
     plt.savefig(FIGURES_DIR / "acf_pacf_daily_mean_pm25.png", dpi=150)
     plt.close(fig)
-    ljung = acorr_ljungbox(daily_mean, lags=[7], return_df=True)
-    adf = adfuller(daily_mean)
-    monthly = clean.groupby("month")["pm25"].agg(median="median", q25=lambda x: x.quantile(0.25), q75=lambda x: x.quantile(0.75), mean="mean")
-    yearly = clean.groupby("year")["pm25"].agg(median="median", q25=lambda x: x.quantile(0.25), q75=lambda x: x.quantile(0.75), mean="mean")
-    monthly["above_25_percent"] = clean.groupby("month")["pm25"].apply(lambda x: 100 * (x > 25).mean())
-    monthly["above_50_percent"] = clean.groupby("month")["pm25"].apply(lambda x: 100 * (x > 50).mean())
-    yearly["above_25_percent"] = clean.groupby("year")["pm25"].apply(lambda x: 100 * (x > 25).mean())
-    yearly["above_50_percent"] = clean.groupby("year")["pm25"].apply(lambda x: 100 * (x > 50).mean())
-    fig, axes = plt.subplots(2, 1, figsize=(12, 8))
-    monthly["median"].plot(kind="bar", ax=axes[0], title="monthly median pm25")
-    yearly["median"].plot(kind="bar", ax=axes[1], title="yearly median pm25")
+
+    # 8. Monthly & Yearly Drift
+    monthly = clean_exp.groupby("month")["pm25"].agg(median="median", q25=lambda s: s.quantile(0.25), q75=lambda s: s.quantile(0.75))
+    yearly = clean_exp.groupby("year")["pm25"].agg(median="median", q25=lambda s: s.quantile(0.25), q75=lambda s: s.quantile(0.75))
+    fig, axes = plt.subplots(2, 1, figsize=(12, 7.5))
+    monthly["median"].plot(kind="bar", ax=axes[0], color="#3182ce", title="Monthly Median PM2.5 (Seasonal Cycle)")
+    axes[0].set_ylabel("Median PM2.5 (ug/m3)")
+    yearly["median"].plot(kind="bar", ax=axes[1], color="#2b6cb0", title="Annual Median PM2.5 (Inter-Annual Drift)")
+    axes[1].set_ylabel("Median PM2.5 (ug/m3)")
     plt.tight_layout()
     plt.savefig(FIGURES_DIR / "pm25_monthly_yearly_drift.png", dpi=150)
     plt.close(fig)
 
-    features, feature_groups = engineer_features(clean)
-    features, high_aod_threshold = add_high_aod_time(features)
-    feature_groups, feature_list = finish_feature_groups(features, feature_groups)
-    dev, test, post_test = separate_test_year(features)
-    dev.to_csv(PROCESSED_DIR / "dev.csv", index=False, encoding="utf-8")
-    test.to_csv(PROCESSED_DIR / "test.csv", index=False, encoding="utf-8")
-    features.to_csv(PROCESSED_DIR / "features_all.csv", index=False, encoding="utf-8")
-    with open(PROCESSED_DIR / "feature_groups.json", "w", encoding="utf-8") as file:
-        json.dump(feature_groups, file, indent=2)
+    # Slide-specific median plots
+    for name, df_plot, title in [
+        ("monthly_median.png", monthly, "Monthly Median PM2.5"),
+        ("yearly_median.png", yearly, "Yearly Median PM2.5"),
+    ]:
+        f, ax = plt.subplots(figsize=(8, 4))
+        df_plot["median"].plot(kind="bar", ax=ax, color="#2b6cb0", title=title)
+        ax.set_ylabel("Median PM2.5 (ug/m3)")
+        plt.tight_layout()
+        plt.savefig(SLIDES_FIGURES_DIR / name, dpi=150)
+        plt.close(f)
 
-    for column in numeric_columns:
-        for metric in ["min", "max", "mean", "std", "25%", "50%", "75%", "skewness", "kurtosis"]:
-            if metric in numeric_summary.columns:
-                exploratory.loc[len(exploratory)] = ["numeric_summary", column, metric, float(numeric_summary.loc[column, metric])]
-    for column in ["NO2", "CO", "O3"]:
-        for month, group in clean.groupby("month"):
-            exploratory.loc[len(exploratory)] = ["missing_by_month", column, "month_" + str(month), float(group[column].isna().sum())]
-        for station, group in clean.groupby("sensor_name"):
-            exploratory.loc[len(exploratory)] = ["missing_by_station", column, station, float(group[column].isna().sum())]
-    exploratory.to_csv(RESULTS_DIR / "Exploratory_Data.csv", index=False, encoding="utf-8", decimal=".")
+    # 9. Lead-Lag Correlations
+    lead_lag_cols = ["AOD", "NO2", "CO", "O3", "wind_speed", "temperature_celsius"]
+    daily_vals = clean_exp.groupby("date")[["pm25"] + lead_lag_cols].mean()
+    ll_rows = []
+    for col in lead_lag_cols:
+        for lag in range(8):
+            pair = pd.concat([daily_vals["pm25"], daily_vals[col].shift(lag)], axis=1).dropna()
+            ll_rows.append({"variable": col, "lag_days": lag, "correlation": float(pair.iloc[:, 0].corr(pair.iloc[:, 1]))})
+    ll_df = pd.DataFrame(ll_rows)
+    fig, ax = plt.subplots(figsize=(12, 4.8))
+    sns.barplot(data=ll_df, x="lag_days", y="correlation", hue="variable", ax=ax)
+    ax.set_title("Cross-Correlation Between PM2.5 (t) and Past Predictors (t - lag)")
+    plt.tight_layout()
+    plt.savefig(FIGURES_DIR / "lead_lag_correlations.png", dpi=150)
+    plt.close(fig)
 
-    temporal_rows = []
-    def add_temporal(variable, metric, value):
-        """add one value to the temporal result table."""
-        temporal_rows.append({"section": "temporal", "variable": variable, "metric": metric, "value": float(value)})
-    add_temporal("date", "unique_dates", clean["date"].nunique())
-    add_temporal("date", "invalid_dates", df["date"].isna().sum())
-    add_temporal("station", "number_of_stations", clean["sensor_name"].nunique())
-    add_temporal("station", "longest_gap_days", station_regularity["longest_gap_days"].max())
-    add_temporal("station", "mean_days_present_percent", station_regularity["days_present_percent"].mean())
-    add_temporal("pm25", "ljung_box_pvalue_lag_7", ljung["lb_pvalue"].iloc[0])
-    add_temporal("pm25", "adf_statistic", adf[0])
-    add_temporal("pm25", "adf_pvalue", adf[1])
-    for year, value in yearly["median"].items():
-        add_temporal("pm25", "median_year_" + str(year), value)
-    for month, value in monthly["median"].items():
-        add_temporal("pm25", "median_month_" + str(month), value)
+    best_ll = ll_df.loc[ll_df.groupby("variable")["correlation"].apply(lambda s: s.abs().idxmax())]
+    f, ax = plt.subplots(figsize=(8, 4))
+    sns.barplot(data=best_ll, x="variable", y="correlation", hue="variable", legend=False, ax=ax, palette="coolwarm")
+    ax.set_title("Strongest Lead-Lag Correlation per Predictor")
+    plt.tight_layout()
+    plt.savefig(SLIDES_FIGURES_DIR / "lead_lag_best.png", dpi=150)
+    plt.close(f)
 
-    model_features = [column for column in feature_list if column in dev.columns]
-    temporal_folds, spatial_folds, standard_folds, unique_dates = make_folds(dev, SEED)
-    preprocessor = make_preprocessing_pipeline(model_features)
-    first_train, first_val = temporal_folds[0]
-    X_train = dev.iloc[first_train][model_features]
-    X_val = dev.iloc[first_val][model_features]
-    preprocessor.fit(X_train)
-    preprocessor.transform(X_val)
-    sentinel_columns = [column for column in ["NO2", "CO", "O3"] if column in dev.columns]
-    fold_correlations = [dev.iloc[train_index][sentinel_columns].corr() for train_index, _ in temporal_folds]
-    max_difference = 0
-    for first_index in range(len(fold_correlations)):
-        for second_index in range(first_index + 1, len(fold_correlations)):
-            max_difference = max(max_difference, (fold_correlations[first_index] - fold_correlations[second_index]).abs().to_numpy().max())
-    save_folds(temporal_folds, FOLDS_DIR / "folds_temporal.json")
-    save_folds(spatial_folds, FOLDS_DIR / "folds_spatial.json")
-    save_folds(standard_folds, FOLDS_DIR / "folds_standard.json")
-
-    fig, ax = plt.subplots(figsize=(12, 3))
-    for number, (train_index, val_index) in enumerate(temporal_folds, start=1):
-        ax.scatter(dev.iloc[train_index]["date"], [number] * len(train_index), s=2, label="train" if number == 1 else None)
-        ax.scatter(dev.iloc[val_index]["date"], [number] * len(val_index), s=2, label="validation" if number == 1 else None)
-    ax.set_title("temporal validation folds")
-    ax.set_xlabel("date")
-    ax.set_ylabel("fold")
-    ax.legend()
+    # 10. Temporal Folds
+    fig, ax = plt.subplots(figsize=(12, 3.5))
+    for num, (tr_idx, va_idx) in enumerate(temporal_folds, start=1):
+        ax.scatter(dev.iloc[tr_idx]["date"], [num] * len(tr_idx), s=2, color="#2b6cb0", label="Train" if num == 1 else None)
+        ax.scatter(dev.iloc[va_idx]["date"], [num] * len(va_idx), s=2, color="#dd6b20", label="Validation" if num == 1 else None)
+    ax.set_title("Expanding-Window Temporal Validation Folds (5 Folds, 1-Day Embargo Gap)")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Fold")
+    ax.legend(loc="upper left")
     plt.tight_layout()
     plt.savefig(FIGURES_DIR / "temporal_folds.png", dpi=150)
     plt.close(fig)
 
-    lead_lag_columns = ["AOD", "NO2", "CO", "O3", "wind_speed", "temperature_celsius"]
-    daily_values = clean.groupby("date")[["pm25"] + lead_lag_columns].mean()
-    lead_lag_rows = []
-    for column in lead_lag_columns:
-        for lag in range(8):
-            pair = pd.concat([daily_values["pm25"], daily_values[column].shift(lag)], axis=1).dropna()
-            lead_lag_rows.append({"variable": column, "lag_days": lag, "correlation": pair.iloc[:, 0].corr(pair.iloc[:, 1])})
-    lead_lag = pd.DataFrame(lead_lag_rows)
-    fig, ax = plt.subplots(figsize=(12, 5))
-    sns.barplot(data=lead_lag, x="lag_days", y="correlation", hue="variable", ax=ax)
-    ax.set_title("pm25 and past predictor correlations")
-    plt.tight_layout()
-    plt.savefig(FIGURES_DIR / "lead_lag_correlations.png", dpi=150)
-    plt.close(fig)
-    for column in lead_lag_columns:
-        one_column = lead_lag[lead_lag["variable"] == column]
-        best = one_column.iloc[one_column["correlation"].abs().argmax()]
-        add_temporal(column, "strongest_absolute_correlation_lag", best["lag_days"])
-        add_temporal(column, "strongest_absolute_correlation", best["correlation"])
-    pd.DataFrame(temporal_rows).to_csv(RESULTS_DIR / "Exploratory_temporal.csv", index=False, encoding="utf-8", decimal=".")
-    print("saved part 1 outputs")
+    return ll_df
+
+
+def run_part1():
+    """Execute complete Part 1 (Steps 1-8) reproducibly."""
+    ensure_directories()
+    random.seed(SEED)
+    np.random.seed(SEED)
+    sns.set_theme(style="whitegrid")
+
+    source = RAW_DIR / "combined_gee_pm25.csv"
+    raw_df = load_combined_data(source)
+
+    # Step 1: Verify raw integrity
+    integrity = verify_dataset_integrity(raw_df)
+
+    # Steps 2-4: Clean sentinel target values and sparse stations (<100 valid rows)
+    clean_df, cleaning_counts, excluded_stations = clean_pm25_and_stations(raw_df)
+    clean_df.to_csv(PROCESSED_DIR / "data_cleaned.csv", index=False, encoding="utf-8")
+    excluded_stations.to_csv(RESULTS_DIR / "excluded_stations.csv", index=False, encoding="utf-8")
+    cleaning_counts.to_csv(RESULTS_DIR / "cleaning_counts.csv", index=False, encoding="utf-8")
+
+    # Step 3: Outlier audit across 4 methods
+    outlier_summary, extreme_episodes, outlier_masks = audit_outliers(clean_df, seed=SEED)
+    outlier_summary.to_csv(RESULTS_DIR / "outlier_comparison.csv", index=False, encoding="utf-8")
+    extreme_episodes.to_csv(RESULTS_DIR / "extreme_pm25_episodes.csv", index=False, encoding="utf-8")
+
+    # Exploratory Data CSV (standardized)
+    exp_data = build_exploratory_data_table(raw_df, clean_df, cleaning_counts, outlier_masks)
+    exp_data.to_csv(RESULTS_DIR / "Exploratory_Data.csv", index=False, encoding="utf-8", decimal=".")
+    exp_data.to_csv(GROUP_RESULTS_DIR / "Exploratory_Data.csv", index=False, encoding="utf-8", decimal=".")
+
+    # Exploratory Temporal CSV (standardized)
+    exp_temporal, _ = compute_temporal_diagnostics(clean_df)
+    exp_temporal.to_csv(RESULTS_DIR / "Exploratory_temporal.csv", index=False, encoding="utf-8", decimal=".")
+    exp_temporal.to_csv(GROUP_RESULTS_DIR / "Exploratory_temporal.csv", index=False, encoding="utf-8", decimal=".")
+
+    # Step 8: Feature engineering (strictly past-only, grouped by physical id)
+    clean_exp = add_exploratory_columns(clean_df)
+    features, feature_groups, feature_list, high_aod_threshold = engineer_features(clean_df)
+    features.to_csv(PROCESSED_DIR / "features_all.csv", index=False, encoding="utf-8")
+    with open(PROCESSED_DIR / "feature_groups.json", "w", encoding="utf-8") as f:
+        json.dump(feature_groups, f, indent=2)
+
+    # Step 6: Chronological split & 3 CV schemes
+    dev, test_2025, post_2026, test_all = separate_partitions(features)
+    dev.to_csv(PROCESSED_DIR / "dev.csv", index=False, encoding="utf-8")
+    test_2025.to_csv(PROCESSED_DIR / "test.csv", index=False, encoding="utf-8")
+    post_2026.to_csv(PROCESSED_DIR / "post_test_2026.csv", index=False, encoding="utf-8")
+    test_all.to_csv(PROCESSED_DIR / "test_all.csv", index=False, encoding="utf-8")
+
+    temporal_folds, spatial_folds, standard_folds, _ = make_folds(dev, SEED)
+    save_folds(temporal_folds, FOLDS_DIR / "folds_temporal.json")
+    save_folds(spatial_folds, FOLDS_DIR / "folds_spatial.json")
+    save_folds(standard_folds, FOLDS_DIR / "folds_standard.json")
+
+    # Step 7: Verify leakage-free pipeline & Sentinel-5P correlation stability across temporal folds
+    preprocessor = make_preprocessing_pipeline(feature_list, scaler_type="robust", imputer_type="median", add_indicator=True)
+    tr0, va0 = temporal_folds[0]
+    preprocessor.fit(dev.iloc[tr0][feature_list])
+    _ = preprocessor.transform(dev.iloc[va0][feature_list])
+
+    sentinel_cols = ["NO2", "CO", "O3"]
+    fold_corrs = [dev.iloc[tr][sentinel_cols].corr() for tr, _ in temporal_folds]
+    max_corr_diff = 0.0
+    for i in range(len(fold_corrs)):
+        for j in range(i + 1, len(fold_corrs)):
+            max_corr_diff = max(max_corr_diff, float((fold_corrs[i] - fold_corrs[j]).abs().to_numpy().max()))
+
+    # Figures
+    ll_df = generate_part1_figures(clean_exp, dev, temporal_folds, spatial_folds, outlier_summary)
+    ll_df.to_csv(RESULTS_DIR / "lead_lag_correlations.csv", index=False, encoding="utf-8")
+
+    summary = {
+        "integrity": integrity,
+        "high_aod_threshold_q75_dev": high_aod_threshold,
+        "sentinel_corr_max_diff_across_temporal_folds": max_corr_diff,
+        "n_dev_rows": int(len(dev)),
+        "n_test_2025_rows": int(len(test_2025)),
+        "n_post_2026_rows": int(len(post_2026)),
+        "n_test_all_rows": int(len(test_all)),
+        "n_model_features": int(len(feature_list)),
+    }
+    with open(RESULTS_DIR / "part1_audit_summary.json", "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    print("Part 1 complete!")
+    print(f"  Raw: {integrity['n_rows_raw']} rows, {integrity['n_unique_ids']} IDs ({integrity['n_unique_sensor_names']} sensor names)")
+    print(f"  Cleaned: {len(clean_df)} rows, {clean_df['id'].nunique()} IDs ({clean_df['sensor_name'].nunique()} sensor names)")
+    print(f"  Dev (<2025): {len(dev)} | Test 2025: {len(test_2025)} | Post 2026: {len(post_2026)}")
+    print(f"  Features engineered: {len(feature_list)} across {len(feature_groups)} families")
+    print(f"  Sentinel-5P correlation max diff across temporal folds: {max_corr_diff:.4f}")
+    return summary
 
 
 if __name__ == "__main__":
-    run_eda()
+    run_part1()

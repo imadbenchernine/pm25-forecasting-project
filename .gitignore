@@ -2,11 +2,16 @@ data/raw/*
 !data/raw/.gitkeep
 data/processed/*
 !data/processed/.gitkeep
+models/*
+catboost_info/
+.vscode/
+pyrefly.toml
 __pycache__/
 .ipynb_checkpoints/
 .venv/
 venv/
 *.pyc
+*.log
 .DS_Store
 node_modules/
 *.zip

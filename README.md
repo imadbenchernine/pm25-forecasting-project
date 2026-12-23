@@ -1,80 +1,68 @@
-# PM2.5 forecasting mini project
+# Spatiotemporal Daily PM2.5 Forecasting in the Mediterranean Basin
 
-The goal is daily PM2.5 forecasting in the Mediterranean Basin. Later parts will compare predictive performance, robustness across validation choices, and the stability of explainability results. Part 1 is complete: the data have been audited, cleaned, explored, and prepared without fitting transformations on validation or test data.
+Complete end-to-end Master 1 AI & Data Science mini project covering **Part 1 (Steps 1–8: Dataset Audit, Cleaning, Leakage-Free Preprocessing, Feature Engineering, Spatiotemporal Validation Splits)** and **Part 2 (Steps 9–12: Multi-Model Benchmarking, Hyperparameter Optimization, Statistical Hypothesis Testing, Controlled Ablations, and Explainability Stability)**.
 
-## Dataset
+## Dataset & Cleaning Summary
 
-The dataset is the Kaggle [Air Quality - Mediterranean Basin (2016-2026)](https://www.kaggle.com/datasets/sarahameziane/air-quality-mediterranean-basin20162026/). Put the downloaded CSV files in `data/raw/`. The license was not included in the local files, so it must be checked on the Kaggle page.
+- **Source**: Kaggle [Air Quality - Mediterranean Basin (2016–2026)](https://www.kaggle.com/datasets/sarahameziane/air-quality-mediterranean-basin20162026/) (`data/raw/combined_gee_pm25.csv`).
+- **Raw dimensions**: `41,718` rows × `15` columns (`98` physical sensor IDs across `94` station names; 4 locations contain co-located dual IDs ~100 m apart).
+- **Cleaned dimensions**: `40,393` valid rows across `80` physical sensor IDs (`76` unique station names) after removing `727` sentinel/non-physical values (`pm25 <= 0`), `8` sensor saturation faults (`pm25 >= 500`), and `15` sparse stations (`< 100` valid rows, `590` rows total) plus `3` dummy sensors with zero valid readings.
+- **Chronological Partitions**:
+  - `data/processed/dev.csv`: `31,172` rows (`< 2025`)
+  - `data/processed/test.csv`: `8,036` rows (`2025` complete holdout year)
+  - `data/processed/post_test_2026.csv`: `1,185` rows (partial `2026` drift check)
 
-The merged input used in Part 1 has 41,718 rows and 15 columns. After the documented PM2.5 cleaning rules, 40,983 rows remain from 91 stations. The development set has 31,286 rows and the complete 2025 test year has 8,149 rows. Partial 2026 rows are kept outside both sets.
-
-## Current status
-
-Part 1 is done: exploration and preprocessing. Model training, statistical comparisons, robustness experiments, and explainability are coming later.
-
-## Structure
+## Project Structure
 
 ```text
 .
+├── main.py                                  # Full end-to-end pipeline runner (Part 1 + Part 2 + Deliverables)
+├── show_results.py                          # Clean terminal viewer for all audit & benchmark results
+├── requirements.txt                         # Reproducible Python dependencies
 ├── data/
-│   ├── raw/
-│   └── processed/
-├── figures/
-│   └── slides/
-├── folds/
-├── notebooks/
-│   ├── 01_eda.ipynb
-│   └── 02_timeseries.ipynb
-├── presentation/
-│   └── slides.pdf
-├── reports/
-│   └── technical_report.pdf
-├── results/
-│   ├── Exploratory_Data.csv
-│   └── Exploratory_temporal.csv
-├── scripts/
-│   └── run_eda.py
+│   ├── raw/                                 # Raw Kaggle datasets (combined_gee_pm25.csv)
+│   └── processed/                           # Cleaned data, dev/test splits, engineered features, feature_groups.json
+├── folds/                                   # Deterministic 5-fold JSON splits (temporal, spatial, standard)
 ├── src/
-│   ├── config.py
-│   ├── features.py
-│   ├── preprocessing.py
-│   └── splits.py
-├── .gitignore
-├── README.md
-└── requirements.txt
+│   ├── config.py                            # Central paths, catalog, SEED=42, BINOME_ID=B01-02
+│   ├── preprocessing.py                     # Steps 1-4 & 7: audits, outlier detection (IQR/Z/IF/LOF), sklearn pipelines
+│   ├── features.py                          # Steps 5 & 8: gap-safe past-only lags, rolling stats, cyclical calendar features
+│   ├── splits.py                            # Step 6: chronological partitioning & 5-fold Temporal/Spatial/Random CV
+│   ├── metrics.py                           # RMSE, MAE, R2, MAPE, SMAPE, NRMSE, MASE, bootstrap CI, Wilcoxon, Holm-Bonferroni
+│   ├── models.py                            # Steps 9-10: G0-G25 model registry (Linear, KNN, SVR, Trees, Boosting, SARIMAX, MLP, LSTM, Voting/Stacking)
+│   └── analysis.py                          # Steps 11-12: statistical tests, ablations, Permutation Importance, TreeSHAP, ranking stability
+├── scripts/
+│   ├── run_eda.py                           # Part 1 pipeline (Steps 1-8)
+│   ├── run_experiments.py                   # Part 2 pipeline (Steps 9-12)
+│   ├── build_notebooks.py                   # Programmatic notebook builder
+│   └── generate_deliverables.py             # Generates reports/technical_report.pdf and presentation/*.pptx
+├── notebooks/
+│   ├── 01_eda.ipynb                         # Steps 1-4 interactive exploration
+│   ├── 02_timeseries.ipynb                  # Steps 5-8 time-series diagnostics & feature engineering
+│   └── 03_modeling_and_explainability.ipynb # Steps 9-12 benchmark, ablations, & explainability
+├── results/                                 # Standardized CSV deliverables (+ results/B01-02/)
+├── figures/                                 # High-resolution diagnostic & presentation plots
+├── models/                                  # Serialized best model artifact
+├── reports/technical_report.pdf             # Full academic technical report (PDF)
+└── presentation/                            # Oral defense slide deck (PPTX)
 ```
 
-## Installation
+## Quick Reproduction
 
-The project was developed with Python 3.10+.
+Run the entire project end-to-end with fixed `SEED = 42`:
 
 ```bash
-python -m venv .venv
-python -m pip install -r requirements.txt
+python main.py
 ```
 
-## Reproduce Part 1
-
-Run from the project root:
+Or run individual stages:
 
 ```bash
-python scripts/run_eda.py
+python scripts/run_eda.py               # Part 1 (Steps 1-8)
+python scripts/run_experiments.py       # Part 2 (Steps 9-12)
+python scripts/generate_deliverables.py # PDF report & PPTX slides
+python show_results.py                  # Print full summary tables to terminal
 ```
-
-Then open and run `notebooks/01_eda.ipynb` followed by `notebooks/02_timeseries.ipynb` from a fresh kernel. The random seed is 42.
-
-## Main outputs
-
-- `results/Exploratory_Data.csv`: audit, missingness, cleaning counts, and numerical summaries.
-- `results/Exploratory_temporal.csv`: timestamp, station-gap, autocorrelation, stationarity, drift, and lead-lag results.
-- `data/processed/dev.csv`: development rows before 2025.
-- `data/processed/test.csv`: the independent complete 2025 test period.
-- `data/processed/features_all.csv`: engineered rows, including partial 2026 rows held outside development and test.
-- `data/processed/feature_groups.json`: feature families for later work.
-- `folds/`: temporal, spatial, and shuffled development folds.
-- `figures/`: Part 1 diagnostic figures and presentation figures under `figures/slides/`.
-- `reports/technical_report.pdf`: academic technical report in English (5 pages).
-- `presentation/slides.pdf`: 15-minute defense presentation slides.
 
 ## Team
 

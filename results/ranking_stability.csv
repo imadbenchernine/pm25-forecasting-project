@@ -1,0 +1,26 @@
+model_group,model_a,model_b,comparison_axis,spearman_rho,jaccard_top5,rho_threshold_met,jaccard_threshold_met,notes
+G2,ElasticNet,ElasticNet,across_folds_temporal,0.28792489562264145,0.31746031746031744,False,False,pairwise fold mean
+G2,ElasticNet,ElasticNet,across_folds_spatial,0.5284251954400208,0.44642857142857134,False,False,pairwise fold mean
+G2,ElasticNet (temporal),ElasticNet (spatial),across_schemes,0.6683224099806602,0.6666666666666666,False,True,temporal vs spatial importance
+G6,ExtraTrees,ExtraTrees,across_folds_temporal,0.41105882352941175,0.46428571428571425,False,False,pairwise fold mean
+G6,ExtraTrees,ExtraTrees,across_folds_spatial,0.3912040816326531,0.3392857142857143,False,False,pairwise fold mean
+G6,ExtraTrees (temporal),ExtraTrees (spatial),across_schemes,0.11479591836734693,0.25,False,False,temporal vs spatial importance
+G8,XGBoost,XGBoost,across_folds_temporal,0.2677972329071869,0.3988095238095238,False,False,pairwise fold mean
+G8,XGBoost,XGBoost,across_folds_spatial,0.544191782965827,0.5214285714285715,False,False,pairwise fold mean
+G8,XGBoost (temporal),XGBoost (spatial),across_schemes,0.6833673469387753,0.6666666666666666,False,True,temporal vs spatial importance
+G9,LightGBM,LightGBM,across_folds_temporal,0.31088647881278164,0.5035714285714286,False,False,pairwise fold mean
+G9,LightGBM,LightGBM,across_folds_spatial,0.4162291799483171,0.6535714285714286,False,True,pairwise fold mean
+G9,LightGBM (temporal),LightGBM (spatial),across_schemes,0.5790816326530612,0.6666666666666666,False,True,temporal vs spatial importance
+G14,MLP,MLP,across_folds_temporal,0.28137556561085975,0.2996031746031746,False,False,pairwise fold mean
+G14,MLP,MLP,across_folds_spatial,0.800938775510204,0.7666666666666667,True,True,pairwise fold mean
+G14,MLP (temporal),MLP (spatial),across_schemes,0.7475510204081632,1.0,False,True,temporal vs spatial importance
+G2,ElasticNet,ExtraTrees,across_models,0.49197182352604457,0.42857142857142855,False,False,temporal CV mean rankings
+G2,ElasticNet,XGBoost,across_models,0.47551760894996803,0.25,False,False,temporal CV mean rankings
+G2,ElasticNet,LightGBM,across_models,0.41774401196078287,0.25,False,False,temporal CV mean rankings
+G2,ElasticNet,MLP,across_models,0.6724166459441361,0.6666666666666666,False,True,temporal CV mean rankings
+G6,ExtraTrees,XGBoost,across_models,0.31837104072398187,0.42857142857142855,False,False,temporal CV mean rankings
+G6,ExtraTrees,LightGBM,across_models,0.36180995475113126,0.42857142857142855,False,False,temporal CV mean rankings
+G6,ExtraTrees,MLP,across_models,0.19176470588235292,0.42857142857142855,False,False,temporal CV mean rankings
+G8,XGBoost,LightGBM,across_models,0.6252488687782805,0.42857142857142855,False,False,temporal CV mean rankings
+G8,XGBoost,MLP,across_models,0.39764705882352935,0.25,False,False,temporal CV mean rankings
+G9,LightGBM,MLP,across_models,0.2504977375565611,0.25,False,False,temporal CV mean rankings

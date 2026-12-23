@@ -1,0 +1,11 @@
+{
+  "best_temporal_cv_model": "ExtraTrees",
+  "best_test_2025_model": "Stacking",
+  "best_test_2025_rmse": 5.181538523593026,
+  "shap_runtimes_sec": {
+    "XGBoost": 0.39943389990366995,
+    "LightGBM": 0.7281980999978259
+  },
+  "n_models_evaluated": 16,
+  "completed_at": "2026-12-22T00:21:04"
+}
